@@ -6,17 +6,49 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
+
+concurrency:
+  group: aiops-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  ci-and-self-heal:
+
+  # --------------------------------------------------
+  # 1. CHECKOUT
+  # --------------------------------------------------
+  checkout:
+    name: 1. Checkout
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 10
 
     steps:
-      - name: 1. Checkout
+      - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify repository
+        run: |
+          echo "Repository checkout successful"
+          echo "Commit: $GITHUB_SHA"
+          git status --short
+
+
+  # --------------------------------------------------
+  # 2. BUILD
+  # --------------------------------------------------
+  build:
+    name: 2. Build
+    needs: checkout
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
 
       - name: Set up Java 21
         uses: actions/setup-java@v4
@@ -24,88 +56,750 @@ jobs:
           distribution: temurin
           java-version: "21"
           cache: maven
+          cache-dependency-path: gamezone/pom.xml
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Install Gemini SDK
-        run: python -m pip install --upgrade google-genai
+      - name: Install AIOps dependencies
+        run: python -m pip install --upgrade google-genai pyyaml
 
-      - name: 2. Build
-        run: python stage_runner.py build
-        env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-
-      - name: 3. Test
-        run: python stage_runner.py test
-        env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-
-      - name: 4. Docker Build
-        run: python stage_runner.py docker_build
-        env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-
-      # NEW: Scan the locally built Docker image with Trivy
-      - name: 5. Trivy Image Security Scan
-        uses: aquasecurity/trivy-action@v0.36.0
-        with:
-          scan-type: image
-          image-ref: gamezone-app:ci
-          format: json
-          output: trivy-image-results.json
-          vuln-type: os,library
-          severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
-          ignore-unfixed: false
-          exit-code: '0'
-
-      - name: 6. Deploy
-        run: python stage_runner.py deploy
-        env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-
-      - name: Read agent result
-        id: result
-        if: always()
+      - name: Run AI-assisted Build
         run: |
-          if [ -f ci-result.json ]; then
-            python -c "import json; d=json.load(open('ci-result.json')); print('success='+str(d['success']).lower()); print('repair_applied='+str(d['repair_applied']).lower())" >> "$GITHUB_OUTPUT"
-          else
-            echo "success=false" >> "$GITHUB_OUTPUT"
-            echo "repair_applied=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Create validated fix Pull Request
-        if: success() && steps.result.outputs.success == 'true' && steps.result.outputs.repair_applied == 'true'
+          python stage_runner.py build -- bash gamezone/mvnw -B -f gamezone/pom.xml -DskipTests package
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          git config user.name "AIOps Bot"
-          git config user.email "aiops-bot@users.noreply.github.com"
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
 
-          BRANCH_NAME="aiops-fix-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-
-          git switch -c "$BRANCH_NAME"
-          git add gamezone/Dockerfile gamezone/.mvn/wrapper/maven-wrapper.properties
-          git commit -m "fix: AI-validated DevOps configuration"
-          git push -u origin "$BRANCH_NAME"
-
-          gh pr create \
-            --title "AIOps: Validated CI/CD recovery" \
-            --body-file ci-report.md \
-            --base main \
-            --head "$BRANCH_NAME"
-
-      - name: Upload CI/CD report and logs
+      - name: Save recovery state
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: aiops-ci-report
+          name: handoff-build
           path: |
-            ci-report.md
-            ci-failure.log
             ci-result.json
+            ci-failure.log
+            aiops-changes.patch
+          if-no-files-found: ignore
+
+
+  # --------------------------------------------------
+  # 3. TEST
+  # --------------------------------------------------
+  test:
+    name: 3. Test
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Restore previous recovery state
+        uses: actions/download-artifact@v4
+        with:
+          name: handoff-build
+          path: handoff
+
+      - name: Apply previous AI repairs
+        run: |
+          if [ -f handoff/ci-result.json ]; then
+            cp handoff/ci-result.json .
+          fi
+
+          if [ -f handoff/ci-failure.log ]; then
+            cp handoff/ci-failure.log .
+          fi
+
+          if [ -s handoff/aiops-changes.patch ]; then
+            git apply --check handoff/aiops-changes.patch
+            git apply handoff/aiops-changes.patch
+          fi
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+          cache-dependency-path: gamezone/pom.xml
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install AIOps dependencies
+        run: python -m pip install --upgrade google-genai pyyaml
+
+      - name: Run AI-assisted Tests
+        run: |
+          python stage_runner.py test -- bash gamezone/mvnw -B -f gamezone/pom.xml test
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+
+      - name: Save recovery state
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: handoff-test
+          path: |
+            ci-result.json
+            ci-failure.log
+            aiops-changes.patch
+          if-no-files-found: ignore
+
+
+  # --------------------------------------------------
+  # 4. SONARQUBE
+  # --------------------------------------------------
+  sonarqube:
+    name: 4. SonarQube Analysis
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Restore previous recovery state
+        uses: actions/download-artifact@v4
+        with:
+          name: handoff-test
+          path: handoff
+
+      - name: Apply previous AI repairs
+        run: |
+          if [ -f handoff/ci-result.json ]; then
+            cp handoff/ci-result.json .
+          fi
+
+          if [ -f handoff/ci-failure.log ]; then
+            cp handoff/ci-failure.log .
+          fi
+
+          if [ -s handoff/aiops-changes.patch ]; then
+            git apply --check handoff/aiops-changes.patch
+            git apply handoff/aiops-changes.patch
+          fi
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+          cache-dependency-path: gamezone/pom.xml
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install AIOps dependencies
+        run: python -m pip install --upgrade google-genai pyyaml
+
+      - name: Run AI-assisted SonarQube Analysis
+        run: |
+          python stage_runner.py sonarqube -- bash gamezone/mvnw -B -f gamezone/pom.xml -DskipTests package sonar:sonar -Dsonar.projectKey=darmickkr_AIOps-Auto-Fixer -Dsonar.organization=darmickkr -Dsonar.host.url=https://sonarcloud.io -Dsonar.qualitygate.wait=true
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+
+      - name: Upload SonarQube metadata
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sonar-metadata
+          path: gamezone/target/sonar/report-task.txt
+          if-no-files-found: ignore
+
+      - name: Save recovery state
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: handoff-sonarqube
+          path: |
+            ci-result.json
+            ci-failure.log
+            aiops-changes.patch
+          if-no-files-found: ignore
+
+
+  # --------------------------------------------------
+  # 5. DOCKER BUILD
+  # --------------------------------------------------
+  docker_build:
+    name: 5. Docker Build
+    needs: sonarqube
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Restore previous recovery state
+        uses: actions/download-artifact@v4
+        with:
+          name: handoff-sonarqube
+          path: handoff
+
+      - name: Apply previous AI repairs
+        run: |
+          if [ -f handoff/ci-result.json ]; then
+            cp handoff/ci-result.json .
+          fi
+
+          if [ -f handoff/ci-failure.log ]; then
+            cp handoff/ci-failure.log .
+          fi
+
+          if [ -s handoff/aiops-changes.patch ]; then
+            git apply --check handoff/aiops-changes.patch
+            git apply handoff/aiops-changes.patch
+          fi
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install AIOps dependencies
+        run: python -m pip install --upgrade google-genai pyyaml
+
+      - name: Run AI-assisted Docker Build
+        run: |
+          python stage_runner.py docker_build -- docker build -t gamezone-app:ci ./gamezone
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+
+      - name: Save recovery state
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: handoff-docker_build
+          path: |
+            ci-result.json
+            ci-failure.log
+            aiops-changes.patch
+          if-no-files-found: ignore
+
+
+  # --------------------------------------------------
+  # 6. TRIVY SECURITY SCAN
+  # --------------------------------------------------
+  trivy:
+    name: 6. Trivy Security Scan
+    needs: docker_build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Restore previous recovery state
+        uses: actions/download-artifact@v4
+        with:
+          name: handoff-docker_build
+          path: handoff
+
+      - name: Apply previous AI repairs
+        run: |
+          if [ -f handoff/ci-result.json ]; then
+            cp handoff/ci-result.json .
+          fi
+
+          if [ -f handoff/ci-failure.log ]; then
+            cp handoff/ci-failure.log .
+          fi
+
+          if [ -s handoff/aiops-changes.patch ]; then
+            git apply --check handoff/aiops-changes.patch
+            git apply handoff/aiops-changes.patch
+          fi
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install AIOps dependencies
+        run: python -m pip install --upgrade google-genai pyyaml
+
+      - name: Install Trivy
+        uses: aquasecurity/setup-trivy@v0.2.0
+        with:
+          version: v0.77.0
+          cache: true
+
+      - name: Run AI-assisted Trivy Scan
+        run: |
+          python stage_runner.py trivy -- bash -c '
+            set -euo pipefail
+
+            # Build from the current workspace on every attempt.
+            # If AI repairs the Dockerfile, the retry uses that repaired file.
+            docker build -t gamezone-app:ci ./gamezone
+
+            # Save findings of every severity for the final report.
+            trivy image \
+              --format json \
+              --output trivy-image-results.json \
+              --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL \
+              --exit-code 0 \
+              gamezone-app:ci
+
+            # Fail the stage only for HIGH or CRITICAL findings.
+            trivy image \
+              --severity HIGH,CRITICAL \
+              --exit-code 1 \
+              gamezone-app:ci
+          '
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+
+      - name: Export Trivy-validated Docker image
+        run: docker save -o trivy-validated-image.tar gamezone-app:ci
+
+      - name: Upload Trivy-validated Docker image
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-validated-image
+          path: trivy-validated-image.tar
+          if-no-files-found: error
+
+      - name: Upload Trivy report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-report
+          path: trivy-image-results.json
+          if-no-files-found: ignore
+
+      - name: Save recovery state
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: handoff-trivy
+          path: |
+            ci-result.json
+            ci-failure.log
+            aiops-changes.patch
+          if-no-files-found: ignore
+
+
+  # --------------------------------------------------
+  # 7. DEPLOY AND VALIDATE
+  # --------------------------------------------------
+  deploy:
+    name: 7. Deploy and Validate
+    needs: trivy
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Restore previous recovery state
+        uses: actions/download-artifact@v4
+        with:
+          name: handoff-trivy
+          path: handoff
+
+      - name: Apply previous AI repairs
+        run: |
+          if [ -f handoff/ci-result.json ]; then
+            cp handoff/ci-result.json .
+          fi
+
+          if [ -f handoff/ci-failure.log ]; then
+            cp handoff/ci-failure.log .
+          fi
+
+          if [ -s handoff/aiops-changes.patch ]; then
+            git apply --check handoff/aiops-changes.patch
+            git apply handoff/aiops-changes.patch
+          fi
+
+      - name: Download Trivy-validated Docker image
+        uses: actions/download-artifact@v4
+        with:
+          name: trivy-validated-image
+          path: .
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install AIOps dependencies
+        run: python -m pip install --upgrade google-genai pyyaml
+
+      - name: Run AI-assisted Deployment
+        run: |
+          python stage_runner.py deploy -- bash -c '
+            set -euo pipefail
+
+            docker load -i trivy-validated-image.tar
+
+            docker rm -f gamezone-ci >/dev/null 2>&1 || true
+
+            docker run -d \
+              --name gamezone-ci \
+              -p 8090:8090 \
+              gamezone-app:ci
+
+            for attempt in $(seq 1 30); do
+              if curl --fail --silent http://127.0.0.1:8090/ >/dev/null; then
+                echo "Deployment validated successfully. HTTP status: 200"
+                exit 0
+              fi
+
+              sleep 2
+            done
+
+            docker logs gamezone-ci || true
+            echo "Deployment readiness validation failed"
+            exit 1
+          '
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+
+      - name: Save recovery state
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: handoff-deploy
+          path: |
+            ci-result.json
+            ci-failure.log
+            aiops-changes.patch
+          if-no-files-found: ignore
+
+
+  # --------------------------------------------------
+  # 8. REPORTS AND NOTIFICATIONS
+  # --------------------------------------------------
+  reports:
+    name: 8. Reports and Notifications
+    needs:
+      - checkout
+      - build
+      - test
+      - sonarqube
+      - docker_build
+      - trivy
+      - deploy
+
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download Build state
+        if: always()
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: handoff-build
+          path: handoff/build
+
+      - name: Download Test state
+        if: always()
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: handoff-test
+          path: handoff/test
+
+      - name: Download SonarQube state
+        if: always()
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: handoff-sonarqube
+          path: handoff/sonarqube
+
+      - name: Download Docker state
+        if: always()
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: handoff-docker_build
+          path: handoff/docker_build
+
+      - name: Download Trivy state
+        if: always()
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: handoff-trivy
+          path: handoff/trivy
+
+      - name: Download Deployment state
+        if: always()
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: handoff-deploy
+          path: handoff/deploy
+
+      - name: Download Trivy report
+        if: always()
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: trivy-report
+          path: reports/input
+
+      - name: Download SonarQube metadata
+        if: always()
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: sonar-metadata
+          path: sonar-data
+
+      - name: Restore latest recovery state
+        if: always()
+        run: |
+          mkdir -p reports
+
+          for stage in deploy trivy docker_build sonarqube test build; do
+            if [ -f "handoff/$stage/ci-result.json" ]; then
+              cp "handoff/$stage/ci-result.json" ci-result.json
+              echo "Restored state from: $stage"
+              break
+            fi
+          done
+
+          for stage in deploy trivy docker_build sonarqube test build; do
+            if [ -f "handoff/$stage/ci-failure.log" ]; then
+              cp "handoff/$stage/ci-failure.log" ci-failure.log
+              break
+            fi
+          done
+
+      - name: Finalize workflow result
+        if: always()
+        env:
+          CHECKOUT_STATUS: ${{ needs.checkout.result }}
+          BUILD_STATUS: ${{ needs.build.result }}
+          TEST_STATUS: ${{ needs.test.result }}
+          SONAR_STATUS: ${{ needs.sonarqube.result }}
+          DOCKER_STATUS: ${{ needs.docker_build.result }}
+          TRIVY_STATUS: ${{ needs.trivy.result }}
+          DEPLOY_STATUS: ${{ needs.deploy.result }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          path = Path("ci-result.json")
+
+          if path.exists():
+              try:
+                  data = json.loads(path.read_text(encoding="utf-8"))
+              except Exception:
+                  data = {}
+          else:
+              data = {}
+
+          statuses = {
+              "checkout": os.environ["CHECKOUT_STATUS"],
+              "build": os.environ["BUILD_STATUS"],
+              "test": os.environ["TEST_STATUS"],
+              "sonarqube": os.environ["SONAR_STATUS"],
+              "docker_build": os.environ["DOCKER_STATUS"],
+              "trivy": os.environ["TRIVY_STATUS"],
+              "deploy": os.environ["DEPLOY_STATUS"],
+          }
+
+          data["workflow_job_statuses"] = statuses
+
+          failed = [
+              name for name, status in statuses.items()
+              if status != "success"
+          ]
+
+          if failed:
+              data["success"] = False
+              if not data.get("failed_stage"):
+                  data["failed_stage"] = failed[0]
+          else:
+              data["success"] = True
+              data["failed_stage"] = None
+
+          path.write_text(
+              json.dumps(data, indent=2),
+              encoding="utf-8"
+          )
+
+          print("Workflow statuses:", statuses)
+          print("Final pipeline success:", data["success"])
+          PY
+
+      - name: Generate CI/CD reports
+        if: always()
+        env:
+          JOB_STATUS_CHECKOUT: ${{ needs.checkout.result }}
+          JOB_STATUS_BUILD: ${{ needs.build.result }}
+          JOB_STATUS_TEST: ${{ needs.test.result }}
+          JOB_STATUS_SONAR: ${{ needs.sonarqube.result }}
+          JOB_STATUS_SONARQUBE: ${{ needs.sonarqube.result }}
+          JOB_STATUS_DOCKER_BUILD: ${{ needs.docker_build.result }}
+          JOB_STATUS_TRIVY: ${{ needs.trivy.result }}
+          JOB_STATUS_DEPLOY: ${{ needs.deploy.result }}
+        run: python report_generator.py
+
+      - name: Send Mailtrap notification
+        if: always()
+        continue-on-error: true
+        run: python mailtrap_notifier.py
+        env:
+          MAILTRAP_HOST: ${{ secrets.MAILTRAP_HOST }}
+          MAILTRAP_USERNAME: ${{ secrets.MAILTRAP_USERNAME }}
+          MAILTRAP_PASSWORD: ${{ secrets.MAILTRAP_PASSWORD }}
+          NOTIFICATION_EMAIL: ${{ secrets.NOTIFICATION_EMAIL }}
+
+      - name: Upload final reports and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aiops-reports
+          path: |
+            reports/
+            ci-result.json
+            ci-failure.log
             trivy-image-results.json
           if-no-files-found: warn
+
+
+  # --------------------------------------------------
+  # 9. CREATE PR FOR VALIDATED AI REPAIR
+  # --------------------------------------------------
+  create_pr:
+    name: 9. Create AI Repair Pull Request
+    needs:
+      - deploy
+      - reports
+
+    if: ${{ needs.deploy.result == 'success' && needs.reports.result == 'success' }}
+
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - name: Download deployment recovery state
+        uses: actions/download-artifact@v4
+        with:
+          name: handoff-deploy
+          path: ${{ runner.temp }}/handoff
+
+      - name: Download final report
+        uses: actions/download-artifact@v4
+        with:
+          name: aiops-reports
+          path: ${{ runner.temp }}/reports
+
+      - name: Check whether AI repair was applied
+        id: repair
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          path = Path(os.environ["RUNNER_TEMP"]) / "handoff" / "ci-result.json"
+
+          if not path.exists():
+              repaired = False
+          else:
+              data = json.loads(path.read_text(encoding="utf-8"))
+              repaired = bool(data.get("repair_applied", False))
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"repair_applied={str(repaired).lower()}\n")
+
+          print("AI repair applied:", repaired)
+          PY
+
+      - name: Apply validated repair patch
+        if: steps.repair.outputs.repair_applied == 'true'
+        run: |
+          PATCH="$RUNNER_TEMP/handoff/aiops-changes.patch"
+
+          if [ ! -s "$PATCH" ]; then
+            echo "No repair patch found."
+            exit 1
+          fi
+
+          git apply --check "$PATCH"
+          git apply "$PATCH"
+
+          git add -u
+
+          if git diff --cached --quiet; then
+            echo "No tracked changes available for PR."
+            exit 0
+          fi
+
+          git config user.name "AIOps Bot"
+          git config user.email "aiops-bot@users.noreply.github.com"
+
+          BRANCH_NAME="aiops-fix-${GITHUB_RUN_ID}"
+
+          git switch -c "$BRANCH_NAME"
+          git commit -m "fix: AI-validated DevOps configuration"
+          git push -u origin "$BRANCH_NAME"
+
+          if [ -f "$RUNNER_TEMP/reports/reports/ci-report.md" ]; then
+            REPORT="$RUNNER_TEMP/reports/reports/ci-report.md"
+          else
+            REPORT="$RUNNER_TEMP/reports/ci-report.md"
+          fi
+
+          gh pr create \
+            --title "AIOps: Validated CI/CD recovery" \
+            --body-file "$REPORT" \
+            --base main \
+            --head "$BRANCH_NAME"
+        env:
+          GH_TOKEN: ${{ github.token }}
