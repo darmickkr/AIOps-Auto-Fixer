@@ -208,7 +208,7 @@ jobs:
 
       - name: Run AI-assisted SonarQube Analysis
         run: |
-          python stage_runner.py sonarqube -- bash gamezone/mvnw -B -f gamezone/pom.xml -DskipTests package sonar:sonar -Dsonar.projectKey=darmickkr_AIOps-Auto-Fixer -Dsonar.organization=darmickkr -Dsonar.host.url=https://sonarcloud.io -Dsonar.qualitygate.wait=true
+          python stage_runner.py sonarqube -- bash gamezone/mvnw -B -f gamezone/pom.xml -DskipTests package org.sonarsource.scanner.maven:sonar-maven-plugin:5.9.0.7382:sonar -Dsonar.projectKey=darmickkr_AIOps-Auto-Fixer -Dsonar.organization=darmickkr -Dsonar.host.url=https://sonarcloud.io -Dsonar.qualitygate.wait=true
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
